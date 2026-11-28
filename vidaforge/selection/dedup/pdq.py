@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -63,6 +64,49 @@ def is_better_pdq_match(
         )
 
     return key(candidate) > key(current)
+
+
+def _summarize_block_matches(
+    query_rows: np.ndarray,
+    target_clips: np.ndarray,
+    distances: np.ndarray,
+    query_clip_indices: np.ndarray,
+) -> Iterator[tuple[int, int, int, int]]:
+    """Count distinct query frames and sum their closest hits per clip pair."""
+    order = np.lexsort((target_clips, query_rows))
+    query_rows = query_rows[order]
+    target_clips = target_clips[order]
+    frame_starts = np.r_[
+        0,
+        np.flatnonzero(
+            (query_rows[1:] != query_rows[:-1])
+            | (target_clips[1:] != target_clips[:-1])
+        )
+        + 1,
+    ]
+    closest = np.minimum.reduceat(distances[order], frame_starts)
+    query_clips = query_clip_indices[query_rows[frame_starts]]
+    target_clips = target_clips[frame_starts]
+    order = np.lexsort((target_clips, query_clips))
+    query_clips = query_clips[order]
+    target_clips = target_clips[order]
+    pair_starts = np.r_[
+        0,
+        np.flatnonzero(
+            (query_clips[1:] != query_clips[:-1])
+            | (target_clips[1:] != target_clips[:-1])
+        )
+        + 1,
+    ]
+    counts = np.diff(np.r_[pair_starts, len(query_clips)])
+    distance_sums = np.add.reduceat(closest[order], pair_starts, dtype=np.int64)
+    return zip(
+        query_clips[pair_starts].tolist(),
+        target_clips[pair_starts].tolist(),
+        counts.tolist(),
+        distance_sums.tolist(),
+        strict=True,
+    )
 
 
 def compute_pdq_hashes(
@@ -449,6 +493,13 @@ class PDQDeduplicator(DeduplicatorBase[PDQDedupConfig]):
 
         query_clip_ids = [feature.clip_id for feature in query_features]
         feature_clip_ids = [feature.clip_id for feature in self.features]
+        clip_id_keys = {clip_id: i for i, clip_id in enumerate(feature_clip_ids)}
+        query_id_keys = np.array(
+            [clip_id_keys.get(clip_id, -1) for clip_id in query_clip_ids]
+        )
+        feature_id_keys = np.array(
+            [clip_id_keys[clip_id] for clip_id in feature_clip_ids]
+        )
         query_hashes = np.ascontiguousarray(np.vstack(query_hash_list), dtype=np.uint8)
         query_hash_clip_indices = np.concatenate(
             [
@@ -461,7 +512,7 @@ class PDQDeduplicator(DeduplicatorBase[PDQDedupConfig]):
         top_k = min(int(self.config.match.top_k), int(self.faiss_hash_index.ntotal))
         if top_k <= 0:
             return {}
-        directed_distances: dict[tuple[int, int], dict[int, int]] = defaultdict(dict)
+        directed_stats: dict[tuple[int, int], tuple[int, int]] = {}
         query_hash_counts = np.bincount(
             query_hash_clip_indices,
             minlength=len(query_clip_ids),
@@ -478,41 +529,49 @@ class PDQDeduplicator(DeduplicatorBase[PDQDedupConfig]):
             query_offsets, ranks = np.nonzero(
                 (block_ids >= 0) & (block_distances <= hamming_threshold)
             )
-            for offset, rank in zip(query_offsets, ranks, strict=True):
-                query_hash_index = start + int(offset)
-                query_clip_index = int(query_hash_clip_indices[query_hash_index])
-                query_clip_id = query_clip_ids[query_clip_index]
-                index_hash_index = int(block_ids[offset, rank])
-                index_clip_index = int(self.faiss_hash_clip_indices[index_hash_index])
-                index_clip_id = feature_clip_ids[index_clip_index]
-                if query_clip_id == index_clip_id:
-                    continue
-                distance = int(block_distances[offset, rank])
+            query_rows = query_offsets + start
+            target_clips = self.faiss_hash_clip_indices[block_ids[query_offsets, ranks]]
+            cross_clip = (
+                query_id_keys[query_hash_clip_indices[query_rows]]
+                != feature_id_keys[target_clips]
+            )
+            if not np.any(cross_clip):
+                continue
+            for (
+                query_clip_index,
+                index_clip_index,
+                count,
+                distance_sum,
+            ) in _summarize_block_matches(
+                query_rows[cross_clip],
+                target_clips[cross_clip],
+                block_distances[query_offsets, ranks][cross_clip],
+                query_hash_clip_indices,
+            ):
                 pair_key = (query_clip_index, index_clip_index)
-                current_distance = directed_distances[pair_key].get(query_hash_index)
-                if current_distance is None or distance < current_distance:
-                    directed_distances[pair_key][query_hash_index] = distance
+                previous_count, previous_sum = directed_stats.get(pair_key, (0, 0))
+                directed_stats[pair_key] = (
+                    previous_count + count,
+                    previous_sum + distance_sum,
+                )
 
         pair_matches: dict[tuple[str, str], dict[str, object]] = {}
-        for (query_clip_index, index_clip_index), hash_distances in sorted(
-            directed_distances.items()
-        ):
+        for (query_clip_index, index_clip_index), (
+            similar_hash_count,
+            distance_sum,
+        ) in sorted(directed_stats.items()):
             query_clip_id = query_clip_ids[query_clip_index]
             index_clip_id = feature_clip_ids[index_clip_index]
             query_hash_count = int(query_hash_counts[query_clip_index])
             if query_hash_count <= 0:
                 continue
-            similar_hash_count = len(hash_distances)
             similar_frame_ratio = float(similar_hash_count / query_hash_count)
             if similar_frame_ratio < self.config.match.min_similar_frame_ratio:
                 continue
             match = {
                 "similar_frame_count": similar_hash_count,
                 "similar_frame_ratio": round(similar_frame_ratio, 6),
-                "mean_hamming_distance": round(
-                    float(np.mean(list(hash_distances.values()))),
-                    6,
-                ),
+                "mean_hamming_distance": round(distance_sum / similar_hash_count, 6),
             }
             pair_key = tuple(sorted((query_clip_id, index_clip_id)))
             existing = pair_matches.get(pair_key)

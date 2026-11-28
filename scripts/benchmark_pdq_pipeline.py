@@ -25,7 +25,11 @@ from vidaforge.index import iter_parquet, write_parquet
 from vidaforge.selection.context import ContextConfig, ContextOrchestrator
 from vidaforge.selection.dedup import DedupConfig, DedupOrchestrator
 from vidaforge.selection.dedup import orchestrator as dedup_orchestration
-from vidaforge.selection.dedup.config import DedupApplyConfig, DedupMatchConfig, PDQDedupConfig
+from vidaforge.selection.dedup.config import (
+    DedupApplyConfig,
+    DedupMatchConfig,
+    PDQDedupConfig,
+)
 from vidaforge.selection.dedup.worker import DedupWorker
 from vidaforge.selection.select import SelectConfig, SelectOrchestrator
 
@@ -48,7 +52,9 @@ class TimedSearch:
         result = self.index.search(queries, top_k)
         self.seconds += time.perf_counter() - begin
         self.max_queries = max(self.max_queries, len(queries))
-        self.max_result_bytes = max(self.max_result_bytes, sum(array.nbytes for array in result))
+        self.max_result_bytes = max(
+            self.max_result_bytes, sum(array.nbytes for array in result)
+        )
         return result
 
 
@@ -100,7 +106,9 @@ class TimedDedupWorker(DedupWorker):
         begin = time.perf_counter()
         result = super().build_duplicate_rows(duplicate_pairs)
         self.record("group", begin)
-        pairs = sorted(duplicate_pairs, key=lambda row: (row["unit_id"], row["similar_unit_id"]))
+        pairs = sorted(
+            duplicate_pairs, key=lambda row: (row["unit_id"], row["similar_unit_id"])
+        )
         self.record("pair_digest", time.perf_counter(), sha256=digest(pairs))
         return result
 
@@ -211,7 +219,12 @@ def benchmark(args):
 
     with PeakRSS() as memory:
         start = time.perf_counter()
-        ray.init(address="local", num_cpus=args.cpus, include_dashboard=False, object_store_memory=150 * 1024**2)
+        ray.init(
+            address="local",
+            num_cpus=args.cpus,
+            include_dashboard=False,
+            object_store_memory=150 * 1024**2,
+        )
         stages["ray_startup"] = time.perf_counter() - start
         pipeline_start = time.perf_counter()
         try:
@@ -220,24 +233,40 @@ def benchmark(args):
 
             begin = time.perf_counter()
             context = ContextOrchestrator().build_context(
-                ContextConfig(prep_path, args.output / "frames", ctx_path, "context", "clips", ffmpeg_bin=args.ffmpeg)
+                ContextConfig(
+                    prep_path,
+                    args.output / "frames",
+                    ctx_path,
+                    "context",
+                    "clips",
+                    ffmpeg_bin=args.ffmpeg,
+                )
             )
             stages["extract_frames"] = time.perf_counter() - begin
             if context.ok_count != len(clips):
-                raise RuntimeError(f"Frame extraction failed for {len(clips) - context.ok_count} clips")
+                raise RuntimeError(
+                    f"Frame extraction failed for {len(clips) - context.ok_count} clips"
+                )
 
             begin = time.perf_counter()
-            records = sorted(iter_parquet(ctx_path, unit="clip"), key=lambda row: row["clip_id"])
+            records = sorted(
+                iter_parquet(ctx_path, unit="clip"), key=lambda row: row["clip_id"]
+            )
             pdq_input = args.output / "pdq-input.parquet"
             # Run the PDQ-only path on every successfully decoded clip.
             write_parquet(({**row, "filter_ok": 1} for row in records), pdq_input)
             stages["context_handoff"] = time.perf_counter() - begin
 
             begin = time.perf_counter()
-            with patch.object(dedup_orchestration, "run_ray_actor_deduping", instrumented_dedup):
+            with patch.object(
+                dedup_orchestration, "run_ray_actor_deduping", instrumented_dedup
+            ):
                 grouped = DedupOrchestrator().dedup(
                     DedupConfig(
-                        pdq_input, dedup_path, "dedup", "context",
+                        pdq_input,
+                        dedup_path,
+                        "dedup",
+                        "context",
                         deduplicators=[PDQDedupConfig()],
                         apply=DedupApplyConfig(replicas=1, batch_size=16),
                         match=DedupMatchConfig(ray_num_cpus=args.cpus),
@@ -250,10 +279,18 @@ def benchmark(args):
             begin = time.perf_counter()
             selected = SelectOrchestrator().select(
                 SelectConfig(
-                    dedup_path, selection_path, "select", "dedup",
+                    dedup_path,
+                    selection_path,
+                    "select",
+                    "dedup",
                     dedup={
                         "dedup_ok": {"equals": 1, "reject_reason": "dedup_failed"},
-                        "pdq": {"keep_ratio": 1.0, "min_keep": 1, "max_keep": 1, "reject_reason": "pdq_duplicate"},
+                        "pdq": {
+                            "keep_ratio": 1.0,
+                            "min_keep": 1,
+                            "max_keep": 1,
+                            "reject_reason": "pdq_duplicate",
+                        },
                     },
                 )
             )
@@ -267,26 +304,54 @@ def benchmark(args):
         end = time.perf_counter()
 
     actor_times, actor_stats = profile_events(profile_dir)
-    selected_rows = sorted(iter_parquet(selection_path, unit="clip"), key=lambda row: row["clip_id"])
+    selected_rows = sorted(
+        iter_parquet(selection_path, unit="clip"), key=lambda row: row["clip_id"]
+    )
     decisions = [
-        (row["clip_id"], json.loads(row["pdq_json"]), row["select_pass"], row["select_reject_reason"])
+        (
+            row["clip_id"],
+            json.loads(row["pdq_json"]),
+            row["select_pass"],
+            row["select_reject_reason"],
+        )
         for row in selected_rows
     ]
-    retained = [row["clip_id"] for row in iter_parquet(selection_path / "pass", unit="clip")]
+    retained = [
+        row["clip_id"] for row in iter_parquet(selection_path / "pass", unit="clip")
+    ]
     fixture = {}
     for path in clips:
         with path.open("rb") as stream:
             fixture[path.name] = hashlib.file_digest(stream, "sha256").hexdigest()
     return {
-        "runtime": {"platform": platform.platform(), "python": platform.python_version(),
-                    "ray": ray.__version__, "faiss": faiss.__version__, "pyav": av.__version__},
+        "runtime": {
+            "platform": platform.platform(),
+            "python": platform.python_version(),
+            "ray": ray.__version__,
+            "faiss": faiss.__version__,
+            "pyav": av.__version__,
+        },
         "revision": subprocess.check_output(
-            ["git", "-C", str(Path(vidaforge.__file__).resolve().parents[1]), "rev-parse", "HEAD"], text=True,
+            [
+                "git",
+                "-C",
+                str(Path(vidaforge.__file__).resolve().parents[1]),
+                "rev-parse",
+                "HEAD",
+            ],
+            text=True,
         ).strip(),
-        "config": {"cpus": args.cpus, "frame_fps": 2, "faiss_backend": "cpu_binary_flat", "top_k": 50},
+        "config": {
+            "cpus": args.cpus,
+            "frame_fps": 2,
+            "faiss_backend": "cpu_binary_flat",
+            "top_k": 50,
+        },
         "fixture_sha256": digest(fixture),
         "clips": len(clips),
-        "sampled_frames": sum(json.loads(row["frame_json"])["sampled_frame_count"] for row in records),
+        "sampled_frames": sum(
+            json.loads(row["frame_json"])["sampled_frame_count"] for row in records
+        ),
         "pipeline_seconds": pipeline_end - pipeline_start,
         "clips_per_second": len(clips) / (pipeline_end - pipeline_start),
         "session_seconds": end - start,
@@ -310,8 +375,12 @@ def main():
     parser.add_argument("--cpus", type=int, default=4)
     args = parser.parse_args()
     report = benchmark(args)
-    (args.output / "benchmark.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"{report['clips_per_second']:.3f} clips/s, {report['retained_count']} retained")
+    (args.output / "benchmark.json").write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    )
+    print(
+        f"{report['clips_per_second']:.3f} clips/s, {report['retained_count']} retained"
+    )
 
 
 if __name__ == "__main__":
