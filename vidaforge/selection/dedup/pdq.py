@@ -22,7 +22,7 @@ from .grouping import merge_duplicate_pairs
 _PDQ_HEX_LENGTH = 64
 _PDQ_BYTES = 32
 _PDQ_BITS = 256
-_CANDIDATE_BLOCK_ROWS = 1024
+_FAISS_QUERY_BLOCK_ROWS = 4096
 
 
 @dataclass(frozen=True, slots=True)
@@ -461,7 +461,6 @@ class PDQDeduplicator(DeduplicatorBase[PDQDedupConfig]):
         top_k = min(int(self.config.match.top_k), int(self.faiss_hash_index.ntotal))
         if top_k <= 0:
             return {}
-        distances, index_hash_ids = self.faiss_hash_index.search(query_hashes, top_k)
         directed_distances: dict[tuple[int, int], dict[int, int]] = defaultdict(dict)
         query_hash_counts = np.bincount(
             query_hash_clip_indices,
@@ -469,12 +468,13 @@ class PDQDeduplicator(DeduplicatorBase[PDQDedupConfig]):
         )
         hamming_threshold = int(self.config.match.hamming_distance_threshold)
 
-        for start in range(0, len(query_hash_clip_indices), _CANDIDATE_BLOCK_ROWS):
-            stop = start + _CANDIDATE_BLOCK_ROWS
-            block_ids = index_hash_ids[start:stop]
-            block_distances = distances[start:stop]
-            # Screen misses in NumPy and bound the size of the temporary
-            # coordinates even for a dense FAISS result.
+        # A match task may contain thousands of clips. Bound the temporary
+        # top-k results and screen misses before iterating in Python.
+        for start in range(0, len(query_hashes), _FAISS_QUERY_BLOCK_ROWS):
+            stop = start + _FAISS_QUERY_BLOCK_ROWS
+            block_distances, block_ids = self.faiss_hash_index.search(
+                query_hashes[start:stop], top_k
+            )
             query_offsets, ranks = np.nonzero(
                 (block_ids >= 0) & (block_distances <= hamming_threshold)
             )
