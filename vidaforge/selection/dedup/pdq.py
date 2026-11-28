@@ -22,6 +22,7 @@ from .grouping import merge_duplicate_pairs
 _PDQ_HEX_LENGTH = 64
 _PDQ_BYTES = 32
 _PDQ_BITS = 256
+_CANDIDATE_BLOCK_ROWS = 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -468,24 +469,25 @@ class PDQDeduplicator(DeduplicatorBase[PDQDedupConfig]):
         )
         hamming_threshold = int(self.config.match.hamming_distance_threshold)
 
-        for query_hash_index, query_clip_index in enumerate(query_hash_clip_indices):
-            query_clip_index = int(query_clip_index)
-            query_clip_id = query_clip_ids[query_clip_index]
-            for distance, index_hash_index in zip(
-                distances[query_hash_index],
-                index_hash_ids[query_hash_index],
-                strict=True,
-            ):
-                index_hash_index = int(index_hash_index)
-                if index_hash_index < 0:
-                    continue
-                distance = int(distance)
-                if distance > hamming_threshold:
-                    continue
+        for start in range(0, len(query_hash_clip_indices), _CANDIDATE_BLOCK_ROWS):
+            stop = start + _CANDIDATE_BLOCK_ROWS
+            block_ids = index_hash_ids[start:stop]
+            block_distances = distances[start:stop]
+            # Screen misses in NumPy and bound the size of the temporary
+            # coordinates even for a dense FAISS result.
+            query_offsets, ranks = np.nonzero(
+                (block_ids >= 0) & (block_distances <= hamming_threshold)
+            )
+            for offset, rank in zip(query_offsets, ranks, strict=True):
+                query_hash_index = start + int(offset)
+                query_clip_index = int(query_hash_clip_indices[query_hash_index])
+                query_clip_id = query_clip_ids[query_clip_index]
+                index_hash_index = int(block_ids[offset, rank])
                 index_clip_index = int(self.faiss_hash_clip_indices[index_hash_index])
                 index_clip_id = feature_clip_ids[index_clip_index]
                 if query_clip_id == index_clip_id:
                     continue
+                distance = int(block_distances[offset, rank])
                 pair_key = (query_clip_index, index_clip_index)
                 current_distance = directed_distances[pair_key].get(query_hash_index)
                 if current_distance is None or distance < current_distance:
