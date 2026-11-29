@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 from pathlib import Path
 from typing import Any, ClassVar
@@ -23,6 +24,7 @@ from .grouping import merge_duplicate_pairs
 _PDQ_HEX_LENGTH = 64
 _PDQ_BYTES = 32
 _PDQ_BITS = 256
+_PDQ_FRAME_CACHE_SIZE = 4096
 _FAISS_QUERY_BLOCK_ROWS = 4096
 
 
@@ -109,35 +111,64 @@ def _summarize_block_matches(
     )
 
 
+def _compute_packed_pdq_hashes(
+    frame_paths: list[Path],
+    *,
+    min_quality: float,
+    cache: OrderedDict[bytes, tuple[np.ndarray, float]],
+) -> tuple[np.ndarray, list[float]]:
+    import pdqhash
+
+    hashes = np.empty((len(frame_paths), _PDQ_BYTES), dtype=np.uint8)
+    quality_values: list[float] = []
+
+    for frame_path in frame_paths:
+        try:
+            frame_data = frame_path.read_bytes()
+        except OSError as exc:
+            raise ValueError(f"failed to read frame: {frame_path}") from exc
+        if not frame_data:
+            raise ValueError(f"failed to read frame: {frame_path}")
+
+        # Index by the encoded contents so copies at different paths can
+        # reuse the PDQ result without retaining decoded image buffers.
+        key = sha256(frame_data).digest()
+        cached = cache.get(key)
+        if cached is None:
+            rgb = cv2.imdecode(np.frombuffer(frame_data, dtype=np.uint8), cv2.IMREAD_COLOR_RGB)
+            if rgb is None:
+                raise ValueError(f"failed to read frame: {frame_path}")
+            hash_bits, quality = pdqhash.compute(rgb)
+            bits = np.asarray(hash_bits, dtype=np.uint8)
+            if bits.size != _PDQ_BITS:
+                raise ValueError(f"expected 256-bit PDQ hash, got {bits.size} bits")
+            cached = (np.packbits(bits), float(quality))
+            cache[key] = cached
+            if len(cache) > _PDQ_FRAME_CACHE_SIZE:
+                cache.popitem(last=False)
+        else:
+            cache.move_to_end(key)
+        packed, quality_value = cached
+        if quality_value < min_quality:
+            continue
+        hashes[len(quality_values)] = packed
+        quality_values.append(quality_value)
+
+    # Keep only the accepted rows when a clip has low-quality frames.
+    if len(quality_values) != len(hashes):
+        hashes = hashes[: len(quality_values)].copy()
+    return hashes, quality_values
+
+
 def compute_pdq_hashes(
     frame_paths: list[Path],
     *,
     min_quality: float,
 ) -> tuple[list[str], list[float]]:
-    import pdqhash
-
-    hashes: list[str] = []
-    quality_values: list[float] = []
-
-    for frame_path in frame_paths:
-        image = cv2.imread(str(frame_path), cv2.IMREAD_COLOR)
-        if image is None:
-            raise ValueError(f"failed to read frame: {frame_path}")
-        rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        hash_bits, quality = pdqhash.compute(rgb)
-        quality_value = float(quality)
-        if quality_value < min_quality:
-            continue
-        bits = np.asarray(hash_bits, dtype=np.uint8)
-        if bits.size != _PDQ_BITS:
-            raise ValueError(f"expected 256-bit PDQ hash, got {bits.size} bits")
-        hash_hex = np.packbits(bits).tobytes().hex()
-        if len(hash_hex) != _PDQ_HEX_LENGTH:
-            raise ValueError(f"expected 64-char PDQ hex, got {len(hash_hex)}")
-        hashes.append(hash_hex)
-        quality_values.append(quality_value)
-
-    return hashes, quality_values
+    hashes, quality_values = _compute_packed_pdq_hashes(
+        frame_paths, min_quality=min_quality, cache=OrderedDict()
+    )
+    return [row.tobytes().hex() for row in hashes], quality_values
 
 
 class PDQDeduplicator(DeduplicatorBase[PDQDedupConfig]):
@@ -152,6 +183,7 @@ class PDQDeduplicator(DeduplicatorBase[PDQDedupConfig]):
     ) -> None:
         super().__init__(config, use_gpu_faiss=use_gpu_faiss)
         self.features: list[PDQFeature] = []
+        self._frame_cache: OrderedDict[bytes, tuple[np.ndarray, float]] = OrderedDict()
         self.faiss_hash: FaissIndex | None = None
         self.faiss_hash_index: Any | None = None
         self.faiss_hash_clip_indices: np.ndarray | None = None
@@ -173,11 +205,11 @@ class PDQDeduplicator(DeduplicatorBase[PDQDedupConfig]):
                 raise ValueError("frame_json.frame_paths must be a list")
             frame_paths = [join_data_dir(str(path)) for path in frame_paths_value]
             input_frame_count = len(frame_paths)
-            hash_values, quality_values = compute_pdq_hashes(
+            hashes, quality_values = _compute_packed_pdq_hashes(
                 frame_paths,
                 min_quality=self.config.feature.min_quality,
+                cache=self._frame_cache,
             )
-            hashes = pdq_hashes_to_array(hash_values)
             quality_mean = (
                 round(float(np.mean(quality_values)), 6)
                 if quality_values
