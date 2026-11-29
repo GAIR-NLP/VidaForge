@@ -53,6 +53,7 @@ def process_context_row(
     frame_config: FrameContextConfig,
     audio_config: AudioContextConfig,
     ffmpeg_bin: str = "ffmpeg",
+    ffmpeg_threads: int | None = None,
 ) -> dict[str, object]:
     """Build Stage 3 Step 1 context metadata for one clip row."""
     output_root = Path(output_data_path).expanduser().resolve()
@@ -97,6 +98,7 @@ def process_context_row(
             input_width=clip_width,
             input_height=clip_height,
             ffmpeg_bin=ffmpeg_bin,
+            ffmpeg_threads=ffmpeg_threads,
         )
     except Exception as exc:  # noqa: BLE001
         context_error = str(exc)

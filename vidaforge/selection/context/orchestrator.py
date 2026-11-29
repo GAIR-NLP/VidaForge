@@ -98,6 +98,9 @@ class ContextOrchestrator:
         output_data_path.mkdir(parents=True, exist_ok=True)
         output_meta_path.mkdir(parents=True, exist_ok=True)
 
+        # Each Ray task runs one FFmpeg process at a time. Cap its video
+        # worker pools to avoid oversubscribing the host across concurrent clips.
+        ffmpeg_threads = max(1, int(config.ray_num_cpus))
         context_worker = partial(
             process_context_row,
             output_data_path=str(output_data_path),
@@ -106,6 +109,7 @@ class ContextOrchestrator:
             frame_config=config.frame,
             audio_config=config.audio,
             ffmpeg_bin=config.ffmpeg_bin,
+            ffmpeg_threads=ffmpeg_threads,
         )
         stats, writer_summary = run_ray_task_processing(
             input_path=input_path,
@@ -138,6 +142,7 @@ class ContextOrchestrator:
             "audio_sample_rate": config.audio.sample_rate,
             "audio_channels": config.audio.channels,
             "ffmpeg_bin": config.ffmpeg_bin,
+            "ffmpeg_threads": ffmpeg_threads,
             "ray_address": config.ray_address,
             "ray_num_cpus": config.ray_num_cpus,
             "batch_size": config.batch_size,

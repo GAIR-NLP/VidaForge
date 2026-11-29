@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 from pathlib import Path
 from typing import Any, ClassVar
@@ -22,6 +24,8 @@ from .grouping import merge_duplicate_pairs
 _PDQ_HEX_LENGTH = 64
 _PDQ_BYTES = 32
 _PDQ_BITS = 256
+_PDQ_FRAME_CACHE_SIZE = 4096
+_FAISS_QUERY_BLOCK_ROWS = 4096
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,35 +68,107 @@ def is_better_pdq_match(
     return key(candidate) > key(current)
 
 
+def _summarize_block_matches(
+    query_rows: np.ndarray,
+    target_clips: np.ndarray,
+    distances: np.ndarray,
+    query_clip_indices: np.ndarray,
+) -> Iterator[tuple[int, int, int, int]]:
+    """Count distinct query frames and sum their closest hits per clip pair."""
+    order = np.lexsort((target_clips, query_rows))
+    query_rows = query_rows[order]
+    target_clips = target_clips[order]
+    frame_starts = np.r_[
+        0,
+        np.flatnonzero(
+            (query_rows[1:] != query_rows[:-1])
+            | (target_clips[1:] != target_clips[:-1])
+        )
+        + 1,
+    ]
+    closest = np.minimum.reduceat(distances[order], frame_starts)
+    query_clips = query_clip_indices[query_rows[frame_starts]]
+    target_clips = target_clips[frame_starts]
+    order = np.lexsort((target_clips, query_clips))
+    query_clips = query_clips[order]
+    target_clips = target_clips[order]
+    pair_starts = np.r_[
+        0,
+        np.flatnonzero(
+            (query_clips[1:] != query_clips[:-1])
+            | (target_clips[1:] != target_clips[:-1])
+        )
+        + 1,
+    ]
+    counts = np.diff(np.r_[pair_starts, len(query_clips)])
+    distance_sums = np.add.reduceat(closest[order], pair_starts, dtype=np.int64)
+    return zip(
+        query_clips[pair_starts].tolist(),
+        target_clips[pair_starts].tolist(),
+        counts.tolist(),
+        distance_sums.tolist(),
+        strict=True,
+    )
+
+
+def _compute_packed_pdq_hashes(
+    frame_paths: list[Path],
+    *,
+    min_quality: float,
+    cache: OrderedDict[bytes, tuple[np.ndarray, float]],
+) -> tuple[np.ndarray, list[float]]:
+    import pdqhash
+
+    hashes = np.empty((len(frame_paths), _PDQ_BYTES), dtype=np.uint8)
+    quality_values: list[float] = []
+
+    for frame_path in frame_paths:
+        try:
+            frame_data = frame_path.read_bytes()
+        except OSError as exc:
+            raise ValueError(f"failed to read frame: {frame_path}") from exc
+        if not frame_data:
+            raise ValueError(f"failed to read frame: {frame_path}")
+
+        # Index by the encoded contents so copies at different paths can
+        # reuse the PDQ result without retaining decoded image buffers.
+        key = sha256(frame_data).digest()
+        cached = cache.get(key)
+        if cached is None:
+            rgb = cv2.imdecode(np.frombuffer(frame_data, dtype=np.uint8), cv2.IMREAD_COLOR_RGB)
+            if rgb is None:
+                raise ValueError(f"failed to read frame: {frame_path}")
+            hash_bits, quality = pdqhash.compute(rgb)
+            bits = np.asarray(hash_bits, dtype=np.uint8)
+            if bits.size != _PDQ_BITS:
+                raise ValueError(f"expected 256-bit PDQ hash, got {bits.size} bits")
+            cached = (np.packbits(bits), float(quality))
+            cache[key] = cached
+            if len(cache) > _PDQ_FRAME_CACHE_SIZE:
+                cache.popitem(last=False)
+        else:
+            cache.move_to_end(key)
+        packed, quality_value = cached
+        if quality_value < min_quality:
+            continue
+        hashes[len(quality_values)] = packed
+        quality_values.append(quality_value)
+
+    # Keep only the accepted rows when a clip has low-quality frames.
+    if len(quality_values) != len(hashes):
+        hashes = hashes[: len(quality_values)].copy()
+    return hashes, quality_values
+
+
 def compute_pdq_hashes(
     frame_paths: list[Path],
     *,
     min_quality: float,
 ) -> tuple[list[str], list[float]]:
-    import pdqhash
-
-    hashes: list[str] = []
-    quality_values: list[float] = []
-
-    for frame_path in frame_paths:
-        image = cv2.imread(str(frame_path), cv2.IMREAD_COLOR)
-        if image is None:
-            raise ValueError(f"failed to read frame: {frame_path}")
-        rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        hash_bits, quality = pdqhash.compute(rgb)
-        quality_value = float(quality)
-        if quality_value < min_quality:
-            continue
-        bits = np.asarray(hash_bits, dtype=np.uint8)
-        if bits.size != _PDQ_BITS:
-            raise ValueError(f"expected 256-bit PDQ hash, got {bits.size} bits")
-        hash_hex = np.packbits(bits).tobytes().hex()
-        if len(hash_hex) != _PDQ_HEX_LENGTH:
-            raise ValueError(f"expected 64-char PDQ hex, got {len(hash_hex)}")
-        hashes.append(hash_hex)
-        quality_values.append(quality_value)
-
-    return hashes, quality_values
+    hashes, quality_values = _compute_packed_pdq_hashes(
+        frame_paths, min_quality=min_quality, cache=OrderedDict()
+    )
+    return [row.tobytes().hex() for row in hashes], quality_values
 
 
 class PDQDeduplicator(DeduplicatorBase[PDQDedupConfig]):
@@ -107,6 +183,7 @@ class PDQDeduplicator(DeduplicatorBase[PDQDedupConfig]):
     ) -> None:
         super().__init__(config, use_gpu_faiss=use_gpu_faiss)
         self.features: list[PDQFeature] = []
+        self._frame_cache: OrderedDict[bytes, tuple[np.ndarray, float]] = OrderedDict()
         self.faiss_hash: FaissIndex | None = None
         self.faiss_hash_index: Any | None = None
         self.faiss_hash_clip_indices: np.ndarray | None = None
@@ -128,11 +205,11 @@ class PDQDeduplicator(DeduplicatorBase[PDQDedupConfig]):
                 raise ValueError("frame_json.frame_paths must be a list")
             frame_paths = [join_data_dir(str(path)) for path in frame_paths_value]
             input_frame_count = len(frame_paths)
-            hash_values, quality_values = compute_pdq_hashes(
+            hashes, quality_values = _compute_packed_pdq_hashes(
                 frame_paths,
                 min_quality=self.config.feature.min_quality,
+                cache=self._frame_cache,
             )
-            hashes = pdq_hashes_to_array(hash_values)
             quality_mean = (
                 round(float(np.mean(quality_values)), 6)
                 if quality_values
@@ -448,6 +525,13 @@ class PDQDeduplicator(DeduplicatorBase[PDQDedupConfig]):
 
         query_clip_ids = [feature.clip_id for feature in query_features]
         feature_clip_ids = [feature.clip_id for feature in self.features]
+        clip_id_keys = {clip_id: i for i, clip_id in enumerate(feature_clip_ids)}
+        query_id_keys = np.array(
+            [clip_id_keys.get(clip_id, -1) for clip_id in query_clip_ids]
+        )
+        feature_id_keys = np.array(
+            [clip_id_keys[clip_id] for clip_id in feature_clip_ids]
+        )
         query_hashes = np.ascontiguousarray(np.vstack(query_hash_list), dtype=np.uint8)
         query_hash_clip_indices = np.concatenate(
             [
@@ -460,57 +544,66 @@ class PDQDeduplicator(DeduplicatorBase[PDQDedupConfig]):
         top_k = min(int(self.config.match.top_k), int(self.faiss_hash_index.ntotal))
         if top_k <= 0:
             return {}
-        distances, index_hash_ids = self.faiss_hash_index.search(query_hashes, top_k)
-        directed_distances: dict[tuple[int, int], dict[int, int]] = defaultdict(dict)
+        directed_stats: dict[tuple[int, int], tuple[int, int]] = {}
         query_hash_counts = np.bincount(
             query_hash_clip_indices,
             minlength=len(query_clip_ids),
         )
         hamming_threshold = int(self.config.match.hamming_distance_threshold)
 
-        for query_hash_index, query_clip_index in enumerate(query_hash_clip_indices):
-            query_clip_index = int(query_clip_index)
-            query_clip_id = query_clip_ids[query_clip_index]
-            for distance, index_hash_index in zip(
-                distances[query_hash_index],
-                index_hash_ids[query_hash_index],
-                strict=True,
+        # A match task may contain thousands of clips. Bound the temporary
+        # top-k results and screen misses before iterating in Python.
+        for start in range(0, len(query_hashes), _FAISS_QUERY_BLOCK_ROWS):
+            stop = start + _FAISS_QUERY_BLOCK_ROWS
+            block_distances, block_ids = self.faiss_hash_index.search(
+                query_hashes[start:stop], top_k
+            )
+            query_offsets, ranks = np.nonzero(
+                (block_ids >= 0) & (block_distances <= hamming_threshold)
+            )
+            query_rows = query_offsets + start
+            target_clips = self.faiss_hash_clip_indices[block_ids[query_offsets, ranks]]
+            cross_clip = (
+                query_id_keys[query_hash_clip_indices[query_rows]]
+                != feature_id_keys[target_clips]
+            )
+            if not np.any(cross_clip):
+                continue
+            for (
+                query_clip_index,
+                index_clip_index,
+                count,
+                distance_sum,
+            ) in _summarize_block_matches(
+                query_rows[cross_clip],
+                target_clips[cross_clip],
+                block_distances[query_offsets, ranks][cross_clip],
+                query_hash_clip_indices,
             ):
-                index_hash_index = int(index_hash_index)
-                if index_hash_index < 0:
-                    continue
-                distance = int(distance)
-                if distance > hamming_threshold:
-                    continue
-                index_clip_index = int(self.faiss_hash_clip_indices[index_hash_index])
-                index_clip_id = feature_clip_ids[index_clip_index]
-                if query_clip_id == index_clip_id:
-                    continue
                 pair_key = (query_clip_index, index_clip_index)
-                current_distance = directed_distances[pair_key].get(query_hash_index)
-                if current_distance is None or distance < current_distance:
-                    directed_distances[pair_key][query_hash_index] = distance
+                previous_count, previous_sum = directed_stats.get(pair_key, (0, 0))
+                directed_stats[pair_key] = (
+                    previous_count + count,
+                    previous_sum + distance_sum,
+                )
 
         pair_matches: dict[tuple[str, str], dict[str, object]] = {}
-        for (query_clip_index, index_clip_index), hash_distances in sorted(
-            directed_distances.items()
-        ):
+        for (query_clip_index, index_clip_index), (
+            similar_hash_count,
+            distance_sum,
+        ) in sorted(directed_stats.items()):
             query_clip_id = query_clip_ids[query_clip_index]
             index_clip_id = feature_clip_ids[index_clip_index]
             query_hash_count = int(query_hash_counts[query_clip_index])
             if query_hash_count <= 0:
                 continue
-            similar_hash_count = len(hash_distances)
             similar_frame_ratio = float(similar_hash_count / query_hash_count)
             if similar_frame_ratio < self.config.match.min_similar_frame_ratio:
                 continue
             match = {
                 "similar_frame_count": similar_hash_count,
                 "similar_frame_ratio": round(similar_frame_ratio, 6),
-                "mean_hamming_distance": round(
-                    float(np.mean(list(hash_distances.values()))),
-                    6,
-                ),
+                "mean_hamming_distance": round(distance_sum / similar_hash_count, 6),
             }
             pair_key = tuple(sorted((query_clip_id, index_clip_id)))
             existing = pair_matches.get(pair_key)

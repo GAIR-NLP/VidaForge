@@ -63,6 +63,7 @@ def build_ffmpeg_extract_frames_audio_cmd(
     audio_sample_rate: int,
     audio_channels: int,
     ffmpeg_bin: str = "ffmpeg",
+    ffmpeg_threads: int | None = None,
 ) -> list[str]:
     """Build one FFmpeg command that writes sampled frames and optional audio."""
     input_file = Path(input_path).expanduser().resolve()
@@ -75,6 +76,9 @@ def build_ffmpeg_extract_frames_audio_cmd(
         ffmpeg_bin,
         "-y",
     ]
+    if ffmpeg_threads is not None:
+        # Input and output codec options apply to the next file only.
+        cmd.extend(["-filter_threads", str(ffmpeg_threads), "-threads:v", str(ffmpeg_threads)])
     cmd.extend(
         [
             "-i",
@@ -89,9 +93,11 @@ def build_ffmpeg_extract_frames_audio_cmd(
             str(frame_jpeg_qscale),
             "-start_number",
             "0",
-            str(frame_output),
         ]
     )
+    if ffmpeg_threads is not None:
+        cmd.extend(["-threads:v", str(ffmpeg_threads)])
+    cmd.append(str(frame_output))
     if audio_output_path is not None:
         _append_audio_output_args(
             cmd,
@@ -135,6 +141,7 @@ def run_ffmpeg_extract_frames_audio(
     input_height: int,
     ffmpeg_bin: str = "ffmpeg",
     timeout_sec: int | None = None,
+    ffmpeg_threads: int | None = None,
 ) -> FFmpegFrameAudioExtractResult:
     """Extract uniformly sampled JPEG frames and optional audio in one FFmpeg process."""
     output_dir = Path(output_path).expanduser().resolve()
@@ -167,6 +174,7 @@ def run_ffmpeg_extract_frames_audio(
         audio_sample_rate=audio_sample_rate,
         audio_channels=audio_channels,
         ffmpeg_bin=ffmpeg_bin,
+        ffmpeg_threads=ffmpeg_threads,
     )
     completed = subprocess.run(
         cmd,
